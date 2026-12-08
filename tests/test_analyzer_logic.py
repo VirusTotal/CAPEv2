@@ -110,7 +110,7 @@ def mock_archive_package(monkeypatch):
             self.options = options or {}
             self.config = config
 
-        def execute(self, path, args, interest):
+        def execute(self, path, args, interest, spoof_parent=True):
             if "execute_error" in self.options:
                 raise self.options["execute_error"]
             if self.options.get("OPT_FREE", False):
@@ -361,6 +361,7 @@ def windows_abstracts_mod(monkeypatch):
         "lib.common",
         "lib.common.common",
         "lib.common.constants",
+        "lib.common.defines",
         "lib.common.exceptions",
         "lib.common.parse_pe",
         "lib.core",
@@ -369,6 +370,8 @@ def windows_abstracts_mod(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
 
     sys.modules["lib.api.process"].Process = MagicMock()
+    sys.modules["lib.api.process"].pid_from_service_name = MagicMock(return_value=0)
+    sys.modules["lib.common.defines"].KERNEL32 = MagicMock()
     sys.modules["lib.common.common"].check_file_extension = lambda p, ext: p
     sys.modules["lib.common.common"].disable_wow64_redirection = lambda fn: fn
     for opt in [

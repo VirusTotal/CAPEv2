@@ -79,6 +79,19 @@ class TestAnalyzerInternals(unittest.TestCase):
         test = analyzer.Analyzer()
         test.prepare()
 
+    def test_register_package_critical_pids_moves_tracked_to_notrack(self):
+        ana = analyzer.Analyzer()
+        with patch("analyzer.Process.retain_pid_monitor_handle") as mock_retain:
+            ana.process_list.add_pid(2416, track=True)
+            mock_retain.reset_mock()
+            ana._register_package_critical_pids([2416, 2416, 2500])
+        self.assertEqual(ana.CRITICAL_PROCESS_LIST, [2416, 2500])
+        self.assertNotIn(2416, ana.process_list.pids)
+        self.assertEqual(ana.process_list.pids_notrack, [2416, 2500])
+        retained_pids = [c[0][0] for c in mock_retain.call_args_list]
+        self.assertIn(2416, retained_pids)
+        self.assertIn(2500, retained_pids)
+
 
 class TestAnalyzerChoosePackage(unittest.TestCase):
     def setUp(self):
@@ -938,6 +951,150 @@ class TestAnalyzerMonitoring(unittest.TestCase):
         self.assertIsNone(ana.LASTINJECT_TIME)
         mock_process.assert_not_called()
         self.call.assert_not_called()
+
+    @patch("analyzer.Process")
+    def test_handle_service_serializes_concurrent_injections(self, mock_process):
+        import threading
+
+        ana = self.analyzer
+        ana.SERVICES_PID = 660
+        inject_started = threading.Event()
+        second_configured = threading.Event()
+        release_inject = threading.Event()
+        second_finished = threading.Event()
+        thread_errors = []
+
+        servproc = MagicMock()
+        servproc.get_filepath.return_value = r"C:\Windows\System32\services.exe"
+
+        def slow_inject(*_args, **_kwargs):
+            inject_started.set()
+            release_inject.wait(timeout=5)
+            return True
+
+        def track_sc_call(args, **_kwargs):
+            if isinstance(args, list) and len(args) >= 3 and args[2] == "WSearch":
+                second_configured.set()
+            return 0
+
+        servproc.inject.side_effect = slow_inject
+        mock_process.return_value = servproc
+        self.call.side_effect = track_sc_call
+
+        def run_handler(name, done_event=None):
+            try:
+                self.pipe_handler._handle_service(name)
+            except BaseException as exc:
+                thread_errors.append(exc)
+            finally:
+                if done_event is not None:
+                    done_event.set()
+
+        t1 = threading.Thread(target=run_handler, args=(b"msiserver",))
+        t2 = threading.Thread(target=run_handler, args=(b"WSearch", second_finished))
+        t1.start()
+        self.assertTrue(inject_started.wait(timeout=5))
+        t2.start()
+        self.assertTrue(second_configured.wait(timeout=5))
+        # Thread 2 must wait on services_lock rather than launching a second concurrent injection.
+        self.assertFalse(second_finished.wait(timeout=0.1))
+        release_inject.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(thread_errors, [])
+        self.assertTrue(second_finished.is_set())
+        self.assertTrue(ana.MONITORED_SERVICES)
+        mock_process.assert_called_once()
+        servproc.inject.assert_called_once()
+        servproc.close.assert_called_once()
+        self.assertEqual(ana.CRITICAL_PROCESS_LIST, [660])
+        self.assertEqual(self.call.call_count, 2)
+
+    @patch("analyzer.Process")
+    def test_handle_service_closes_process_and_releases_lock_on_error(self, mock_process):
+        ana = self.analyzer
+        ana.SERVICES_PID = 660
+        servproc = MagicMock()
+        servproc.get_filepath.return_value = r"C:\Windows\System32\services.exe"
+        servproc.inject.side_effect = RuntimeError("inject failed")
+        mock_process.return_value = servproc
+
+        with self.assertRaises(RuntimeError):
+            self.pipe_handler._handle_service(b"msiserver")
+
+        servproc.close.assert_called_once()
+        self.assertFalse(ana.MONITORED_SERVICES)
+        self.assertFalse(ana.services_lock.locked())
+
+    @patch("analyzer.Process")
+    def test_handle_service_rejects_unsafe_service_name_and_false_inject(self, mock_process):
+        ana = self.analyzer
+        ana.SERVICES_PID = 660
+        servproc = MagicMock()
+        servproc.get_filepath.return_value = r"C:\Windows\System32\services.exe"
+        servproc.inject.return_value = False
+        mock_process.return_value = servproc
+
+        # Crafted argument-injection or remote-host payloads must not be passed to sc config.
+        for bad_name in (b"svc binpath= C:\\evil.exe", b"\\\\remote\\svc", b"   "):
+            with self.subTest(bad_name=bad_name):
+                self.pipe_handler._handle_service(bad_name)
+        self.call.assert_not_called()
+        # False inject must not mark services.exe as monitored.
+        self.assertFalse(ana.MONITORED_SERVICES)
+        self.assertEqual(servproc.close.call_count, 3)
+
+        # Valid Windows service names containing $ or {GUID} are still configured safely via argv list.
+        ana.MONITORED_SERVICES = True
+        for good_name in (b"MSSQL$SQLEXPRESS", b"{12345678-1234-1234-1234-1234567890ab}"):
+            with self.subTest(good_name=good_name):
+                self.call.reset_mock()
+                self.pipe_handler._handle_service(good_name)
+                self.call.assert_called_once()
+                self.assertEqual(self.call.call_args[0][0], ["sc", "config", good_name.decode(), "type=", "own"])
+
+    def test_handle_loaded_keeps_notrack_pid_out_of_tracked_pids(self):
+        ana = self.analyzer
+        ana.process_list.add_pid(2416, track=False)
+        self.pipe_handler._handle_loaded(b"2416")
+        self.assertNotIn(2416, ana.process_list.pids)
+        self.assertIn(2416, ana.process_list.pids_notrack)
+
+    @patch("analyzer.Process")
+    def test_handle_process_skips_already_monitored_notrack_pid(self, mock_process):
+        ana = self.analyzer
+        ana.config = MagicMock()
+        ana.process_list.add_pid(2416, track=False)
+        self.pipe_handler._handle_process(data=b"2416,9999")
+        mock_process.assert_not_called()
+        self.assertEqual(0, ana.NUM_INJECTED)
+
+    @patch("analyzer.Process")
+    def test_handle_process_coordinates_services_pid_with_services_lock(self, mock_process):
+        ana = self.analyzer
+        ana.config = MagicMock()
+        ana.SERVICES_PID = 660
+        mock_proc = MagicMock()
+        mock_proc.get_filepath.return_value = r"C:\Windows\System32\services.exe"
+        mock_proc.is_64bit.return_value = True
+        mock_proc.inject.return_value = True
+        mock_process.return_value = mock_proc
+
+        with patch("analyzer.INJECT_LIST", []):
+            self.pipe_handler._handle_process(data=b"660,777")
+            self.assertEqual(analyzer.INJECT_LIST, [660])
+        self.assertTrue(ana.MONITORED_SERVICES)
+        self.assertEqual(ana.CRITICAL_PROCESS_LIST, [660])
+        self.assertEqual(1, ana.NUM_INJECTED)
+        mock_proc.inject.assert_called_once()
+
+        # Second PROCESS announcement for SERVICES_PID must not double-inject.
+        mock_proc.inject.reset_mock()
+        with patch("analyzer.INJECT_LIST", []):
+            self.pipe_handler._handle_process(data=b"660,778")
+            self.assertEqual(analyzer.INJECT_LIST, [])
+        mock_proc.inject.assert_not_called()
+        self.assertEqual(1, ana.NUM_INJECTED)
 
     @patch("analyzer.Process")
     def test_inject_process(self, mock_process):

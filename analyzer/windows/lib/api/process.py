@@ -9,6 +9,7 @@ import ntpath
 import os
 import platform
 import random
+import struct
 import subprocess
 import sys
 import threading
@@ -102,6 +103,34 @@ CSIDL_SYSTEM = 0x0025
 CSIDL_SYSTEMX86 = 0x0029
 CSIDL_PROGRAM_FILES = 0x0026
 CSIDL_PROGRAM_FILESX86 = 0x002A
+
+# Service states in SERVICE_STATUS_PROCESS.dwCurrentState
+_SERVICE_STOPPED = 1
+_SERVICE_STOP_PENDING = 3
+
+
+def pid_from_service_name(servicename):
+    """Return the running PID for a Windows service, or 0 if unavailable."""
+    sc_handle = ADVAPI32.OpenSCManagerA(None, None, 0x0001)
+    if not sc_handle:
+        return 0
+    serv_handle = None
+    try:
+        serv_handle = ADVAPI32.OpenServiceW(sc_handle, servicename, 0x0005)
+        if not serv_handle:
+            return 0
+        buf = create_string_buffer(36)
+        needed = DWORD(0)
+        if not ADVAPI32.QueryServiceStatusEx(serv_handle, 0, buf, sizeof(buf), byref(needed)):
+            return 0
+        status = struct.unpack("IIIIIIIII", buf.raw)
+        if status[1] in (_SERVICE_STOPPED, _SERVICE_STOP_PENDING):
+            return 0
+        return status[7]
+    finally:
+        if serv_handle:
+            ADVAPI32.CloseServiceHandle(serv_handle)
+        ADVAPI32.CloseServiceHandle(sc_handle)
 
 IOCTL_PID = 0x222008
 IOCTL_CUCKOO_PATH = 0x22200C
@@ -857,24 +886,18 @@ class Process:
         except subprocess.CalledProcessError as e:
             log.error("Failed to collect %s process info: %s", process_name, e.output)
 
-    def execute(self, path, args=None, kernel_analysis=False):
+    def execute(self, path, args=None, kernel_analysis=False, spoof_parent=True):
         """Execute sample process.
         @param path: sample path.
         @param args: process args.
+        @param kernel_analysis: enable zer0m0n kernel analysis.
+        @param spoof_parent: spoof explorer.exe as the parent process.
         @return: operation status.
         """
         if not os.access(path, os.X_OK):
             log.error('Unable to access file at path "%s", execution aborted', path)
             return False
 
-        startup_info = STARTUPINFOEXW()
-        startup_info.StartupInfo.cb = sizeof(STARTUPINFOEXW)
-        attr_list, attr_buf, h_parent = self.build_parent_attribute_list()
-        startup_info.lpAttributeList = attr_list
-        # STARTF_USESHOWWINDOW
-        startup_info.StartupInfo.dwFlags = 1
-        # SW_SHOWNORMAL
-        startup_info.StartupInfo.wShowWindow = 1
         process_info = PROCESS_INFORMATION()
 
         arguments = f'"{path}" '
@@ -882,7 +905,6 @@ class Process:
             arguments += args
 
         self.path = path
-        creation_flags = CREATE_NEW_CONSOLE | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
 
         # Use the custom execution directory if provided, otherwise launch in the same location
         # where the sample resides (default %TEMP%)
@@ -893,22 +915,45 @@ class Process:
         # Try to create the custom directories so that the execution path is deemed valid
         create_custom_folders(execution_directory)
 
-        created = KERNEL32.CreateProcessW(
-            path, arguments, None, None, False, creation_flags, None, execution_directory, byref(startup_info), byref(process_info)
-        )
-        last_error = KERNEL32.GetLastError()
+        created = False
+        if spoof_parent:
+            startup_info = STARTUPINFOEXW()
+            startup_info.StartupInfo.cb = sizeof(STARTUPINFOEXW)
+            attr_list, attr_buf, h_parent = self.build_parent_attribute_list()
+            startup_info.lpAttributeList = attr_list
+            # STARTF_USESHOWWINDOW
+            startup_info.StartupInfo.dwFlags = 1
+            # SW_SHOWNORMAL
+            startup_info.StartupInfo.wShowWindow = 1
+            creation_flags = CREATE_NEW_CONSOLE | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
 
-        if h_parent:
-            KERNEL32.CloseHandle(h_parent)
-        if attr_list:
-            KERNEL32.DeleteProcThreadAttributeList(attr_list)
+            created = KERNEL32.CreateProcessW(
+                path,
+                arguments,
+                None,
+                None,
+                False,
+                creation_flags,
+                None,
+                execution_directory,
+                byref(startup_info),
+                byref(process_info),
+            )
+            last_error = KERNEL32.GetLastError()
+
+            if h_parent:
+                KERNEL32.CloseHandle(h_parent)
+            if attr_list:
+                KERNEL32.DeleteProcThreadAttributeList(attr_list)
+
+            if not created:
+                log.warning(
+                    'Failed to execute process from path "%s" with explorer parent (Error: %s), retrying without parent attribute',
+                    path,
+                    get_error_string(last_error),
+                )
 
         if not created:
-            log.warning(
-                'Failed to execute process from path "%s" with explorer parent (Error: %s), retrying without parent attribute',
-                path,
-                get_error_string(last_error),
-            )
             fallback_startup_info = STARTUPINFOW()
             fallback_startup_info.cb = sizeof(fallback_startup_info)
             fallback_startup_info.dwFlags = 1
@@ -1067,7 +1112,7 @@ class Process:
                 return True
         return False
 
-    def write_monitor_config(self, interest=None, nosleepskip=False):
+    def write_monitor_config(self, interest=None, nosleepskip=False, count_process=True):
         config_path = os.path.join(Path.cwd(), "dll", f"{self.pid}.ini")
         log.info("Monitor config for process %s: %s", self.pid, config_path)
 
@@ -1076,9 +1121,10 @@ class Process:
         if logserver_path not in LOGSERVER_POOL:
             LOGSERVER_POOL[logserver_path] = LogServer(self.config.ip, self.config.port, logserver_path)
 
-        if "tlsdump" not in self.options:
+        if count_process and "tlsdump" not in self.options:
             Process.process_num += 1
-        firstproc = Process.process_num == 1
+        firstproc = count_process and Process.process_num == 1
+        interest_str = interest or ""
 
         with open(config_path, "w", encoding="utf-8") as config:
             config.write(f"host-ip={self.config.ip}\n")
@@ -1090,17 +1136,20 @@ class Process:
             config.write(f"pythonpath={os.path.dirname(sys.executable)}\n")
             config.write(f"first-process={1 if firstproc else 0}\n")
             config.write(f"startup-time={Process.startup_time}\n")
-            config.write(f"file-of-interest={interest}\n")
+            config.write(f"file-of-interest={interest_str}\n")
             config.write(f"shutdown-mutex={SHUTDOWN_MUTEX}\n")
             config.write(f"terminate-event={TERMINATE_EVENT}{self.pid}\n")
 
             if nosleepskip or (
-                "force-sleepskip" not in self.options and len(interest) > 2 and interest[:2] != "\\:" and Process.process_num <= 2
+                "force-sleepskip" not in self.options
+                and len(interest_str) > 2
+                and interest_str[:2] != "\\:"
+                and Process.process_num <= 2
             ):
                 config.write("force-sleepskip=0\n")
 
             if "norefer" not in self.options and "referrer" not in self.options:
-                config.write(f"referrer={get_referrer_url(interest)}\n")
+                config.write(f"referrer={get_referrer_url(interest_str)}\n")
 
             server_options = [
                 "dll",
@@ -1126,10 +1175,11 @@ class Process:
                     config.write(f"{optname}={option}\n")
                     log.info("Option '%s' with value '%s' sent to monitor", optname, option)
 
-    def inject(self, interest=None, nosleepskip=False):
+    def inject(self, interest=None, nosleepskip=False, count_process=True):
         """Cuckoo DLL injection.
         @param interest: path to file of interest, handed to cuckoomon config
         @param nosleepskip: skip sleep or not
+        @param count_process: increment Process.process_num and allow first-process=1
         """
         global LOGSERVER_POOL
 
@@ -1173,7 +1223,7 @@ class Process:
         if ttd:
             self.options["no-iat"] = 1
 
-        self.write_monitor_config(interest, nosleepskip)
+        self.write_monitor_config(interest, nosleepskip, count_process=count_process)
 
         path = os.path.dirname(nt_path_to_dos_path_ansi(self.get_filepath()))
 

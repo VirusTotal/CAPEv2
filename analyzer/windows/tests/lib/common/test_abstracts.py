@@ -117,6 +117,23 @@ class TestPackageExecuteMonitorHandle(unittest.TestCase):
         proc.resume.assert_called_once()
         proc.close.assert_called_once()
 
+    def test_execute_forwards_spoof_parent_flag(self):
+        proc = MagicMock()
+        proc.execute.return_value = True
+        proc.pid = 222
+
+        pkg = abstracts.Package(options={}, config=MagicMock())
+        with patch("lib.common.abstracts.Process", return_value=proc):
+            pid = pkg.execute("C:\\Windows\\system32\\msiexec.exe", '/I "x.msi"', "x.msi", spoof_parent=False)
+
+        self.assertEqual(pid, 222)
+        proc.execute.assert_called_once_with(
+            path="C:\\Windows\\system32\\msiexec.exe",
+            args='/I "x.msi"',
+            kernel_analysis=False,
+            spoof_parent=False,
+        )
+
 
 class TestPackageEnumPaths(unittest.TestCase):
     def test_system_drive_and_home_drive_add_separator(self):

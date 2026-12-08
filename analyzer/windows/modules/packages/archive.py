@@ -78,8 +78,8 @@ class Archive(Package):
     """
     option_names = sorted(set(DLL_OPTIONS + ARCHIVE_OPTIONS + (OPT_MULTI_PASSWORD,)))
 
-    def execute(self, path, args, interest):
-        pid = super().execute(path, args, interest)
+    def execute(self, path, args, interest, spoof_parent=True):
+        pid = super().execute(path, args, interest, spoof_parent=spoof_parent)
         if self.options.get(OPT_FREE, False):
             self._free_mode_execution_succeeded = True
         return pid
